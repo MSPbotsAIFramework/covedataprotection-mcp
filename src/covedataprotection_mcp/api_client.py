@@ -83,9 +83,9 @@ class CoveClient:
         self._password = password
         self._base_url = base_url
 
-    async def call(self, method: str, params: dict | None = None) -> Any:
+    async def call(self, method: str, params: dict | None = None, *, retry: bool = True) -> Any:
         visa = await self._login()
-        return await self._invoke(method, params, visa)
+        return await self._invoke(method, params, visa, retry=retry)
 
     async def _login(self) -> str:
         body = {
@@ -112,7 +112,7 @@ class CoveClient:
             raise CoveError(401, "Login succeeded but no visa was returned")
         return visa
 
-    async def _invoke(self, method: str, params: dict | None, visa: str) -> Any:
+    async def _invoke(self, method: str, params: dict | None, visa: str, *, retry: bool = True) -> Any:
         body = {
             "jsonrpc": "2.0",
             "visa": visa,
@@ -120,24 +120,25 @@ class CoveClient:
             "method": method,
             "params": params or {},
         }
-        data = await self._post(body)
+        data = await self._post(body, retry=retry)
         return data.get("result")
 
-    async def _post(self, body: dict) -> dict:
+    async def _post(self, body: dict, *, retry: bool = True) -> dict:
         client = _get_http_client()
 
         last_exc: Exception | None = None
-        for attempt in range(_MAX_RETRIES + 1):
+        max_retries = _MAX_RETRIES if retry else 0
+        for attempt in range(max_retries + 1):
             try:
                 resp = await client.post(self._base_url, json=body)
             except httpx.RequestError as e:
                 last_exc = e
-                if attempt < _MAX_RETRIES:
+                if attempt < max_retries:
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
                 raise CoveError(0, f"{e or type(e).__name__} (url={self._base_url})") from e
 
-            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+            if resp.status_code in _RETRYABLE_STATUS and attempt < max_retries:
                 delay = self._retry_delay(resp, attempt)
                 await asyncio.sleep(delay)
                 continue
@@ -180,3 +181,23 @@ class CoveClient:
             raise CoveError(resp.status_code if resp.status_code >= 400 else 400, msg)
         if resp.status_code >= 400:
             raise CoveError(resp.status_code, data.get("raw_response") or resp.text)
+
+
+_READ_PREFIXES = ("Get", "Enumerate", "Find", "Is", "Lookup", "Verify")
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): the generated path is /jsonrpc/<Method>,
+    the body is the JSON-RPC params object. Only read-type methods are retried (429/5xx/network);
+    every other method is sent exactly once so a change can never run twice."""
+
+    def __init__(self, client: CoveClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, **_unused: Any) -> Any:
+        if method != "POST" or not path.startswith("/jsonrpc/"):
+            raise CoveError(400, "Invalid path")
+        name = path[len("/jsonrpc/"):]
+        if not name.isalnum():
+            raise CoveError(400, "Invalid method name")
+        return await self._client.call(name, json_body if isinstance(json_body, dict) else {}, retry=name.startswith(_READ_PREFIXES))
