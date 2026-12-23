@@ -84,7 +84,7 @@ class GatewayTokenMiddleware:
             _gateway_creds_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all Cove Data Protection tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -129,5 +129,17 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     misc.register(mcp, client_factory)
     partners.register(mcp, client_factory)
     users.register(mcp, client_factory)
+
+    # Spec-generated tools: every one (reads included) is off by default and is only
+    # registered when the server supplies check_grant (explicit-grant gate).
+    from .api_client import GeneratedClient
+    from .tools import generated
+    from .tools.generated_review import guard, shape
+
+    def generated_factory():
+        client = client_factory()
+        return None if client is None else GeneratedClient(client)
+
+    generated.register(mcp, generated_factory, check_grant=check_grant, guard=guard, shape=shape)
 
     return mcp
