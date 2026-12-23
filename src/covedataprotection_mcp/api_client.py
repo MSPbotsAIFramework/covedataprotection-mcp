@@ -174,6 +174,8 @@ class CoveClient:
                 await asyncio.sleep(delay)
                 continue
 
+            if write and 300 <= resp.status_code < 400:  # an unfollowed redirect is no confirmation
+                raise _write_error(resp.status_code)
             data = self._parse_body(resp)
             try:
                 self._raise_for_error(resp, data)
