@@ -62,7 +62,7 @@ class CoveError(Exception):
 
     def to_envelope(self) -> str:
         code, retryable = _classify(self.status_code)
-        return error_envelope(code, self.message, retryable and not self.write)
+        return error_envelope(code, self.message, retryable and (not self.write or self.status_code == 429))
 
 
 def _write_error(status_code: int, *, sent: bool = True, detail: str = "") -> CoveError:
@@ -105,9 +105,9 @@ class CoveClient:
         self._password = password
         self._base_url = base_url
 
-    async def call(self, method: str, params: dict | None = None) -> Any:
+    async def call(self, method: str, params: dict | None = None, *, retry: bool | None = None) -> Any:
         visa = await self._login()
-        return await self._invoke(method, params, visa)
+        return await self._invoke(method, params, visa, retry=retry)
 
     async def _login(self) -> str:
         body = {
@@ -134,7 +134,7 @@ class CoveClient:
             raise CoveError(401, "Login succeeded but no visa was returned")
         return visa
 
-    async def _invoke(self, method: str, params: dict | None, visa: str) -> Any:
+    async def _invoke(self, method: str, params: dict | None, visa: str, *, retry: bool | None = None) -> Any:
         body = {
             "jsonrpc": "2.0",
             "visa": visa,
@@ -144,7 +144,7 @@ class CoveClient:
         }
         # Every call is a POST, so the method name decides: anything that is not a known read is a
         # change and is sent once. After a timeout or a 5xx Cove may already have done it.
-        write = not method.startswith(("Enumerate", "Get"))
+        write = (not method.startswith(("Enumerate", "Get"))) if retry is None else not retry
         data = await self._post(body, write=write)
         if write and (not data or "raw_response" in data):
             raise CoveError(502, "Result unknown: Cove Data Protection gave an unreadable answer. The change may "
@@ -184,6 +184,9 @@ class CoveClient:
                 internal = isinstance(err, dict) and err.get("code") == -32603  # JSON-RPC "Internal error"
                 if write and (resp.status_code >= 500 or resp.status_code == 408 or internal):
                     raise _write_error(resp.status_code, detail=str(e.message)) from e
+                if write and resp.status_code == 429:
+                    raise CoveError(429, "Not executed: Cove Data Protection is rate limiting requests (HTTP 429). "
+                                    "The change was not carried out; try again later.", write=True) from e
                 e.write = write
                 raise
             return data
@@ -222,3 +225,25 @@ class CoveClient:
             raise CoveError(resp.status_code if resp.status_code >= 400 else 400, msg)
         if resp.status_code >= 400:
             raise CoveError(resp.status_code, data.get("raw_response") or resp.text)
+
+
+# Get* methods the vendor schema marks as not constant: sent once like a change.
+_NON_IDEMPOTENT_GETS = frozenset(("GetAutoDeployCommandLine", "GetEndCustomerEulaState", "GetEulaInfo", "GetPartnerEulaInfo", "GetUserPassport"))
+_READ_PREFIXES = ("Get", "Enumerate", "Find", "Is", "Lookup", "Verify")
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): the generated path is /jsonrpc/<Method>,
+    the body is the JSON-RPC params object. Only read-type methods are retried (429/5xx/network);
+    every other method is sent exactly once so a change can never run twice."""
+
+    def __init__(self, client: CoveClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, **_unused: Any) -> Any:
+        if method != "POST" or not path.startswith("/jsonrpc/"):
+            raise CoveError(400, "Invalid path")
+        name = path[len("/jsonrpc/"):]
+        if not name.isalnum():
+            raise CoveError(400, "Invalid method name")
+        return await self._client.call(name, json_body if isinstance(json_body, dict) else {}, retry=name.startswith(_READ_PREFIXES) and name not in _NON_IDEMPOTENT_GETS)
