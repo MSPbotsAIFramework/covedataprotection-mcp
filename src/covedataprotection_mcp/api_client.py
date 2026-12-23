@@ -73,7 +73,7 @@ def _write_error(status_code: int, *, sent: bool = True, detail: str = "") -> Co
     if detail:
         what += f" ({detail[:300]})"
     return CoveError(
-        status_code,
+        status_code if status_code >= 500 else 0,  # never filed as a bad argument
         f"Result unknown: {what}. The change may already have been carried out. "
         "Check in Cove Data Protection first; do not run it again before that.",
         write=True,
@@ -180,7 +180,9 @@ class CoveClient:
             try:
                 self._raise_for_error(resp, data)
             except CoveError as e:
-                if write and (resp.status_code >= 500 or resp.status_code == 408):
+                err = data.get("error")
+                internal = isinstance(err, dict) and err.get("code") == -32603  # JSON-RPC "Internal error"
+                if write and (resp.status_code >= 500 or resp.status_code == 408 or internal):
                     raise _write_error(resp.status_code, detail=str(e.message)) from e
                 e.write = write
                 raise

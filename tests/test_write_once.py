@@ -75,8 +75,8 @@ async def test_reads_are_still_retried(upstream, outcome):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [b"", b"<html>proxy</html>"])
-async def test_unreadable_answer_to_a_write_is_unclear(monkeypatch, body):
+@pytest.mark.parametrize("body", [b"", b"<html>proxy</html>", b'{"error": {"code": -32603, "message": "Internal error"}}'])
+async def test_no_real_answer_to_a_write_is_unclear(monkeypatch, body):
     def handler(request):
         if json.loads(request.content)["method"] == "Login":
             return httpx.Response(200, json={"visa": "v"})
@@ -86,3 +86,16 @@ async def test_unreadable_answer_to_a_write_is_unclear(monkeypatch, body):
     monkeypatch.setattr(api, "_get_http_client", lambda: http)
     error = await failure(api.CoveClient("p", "u", "s", "https://cove.test/api"), "AddUser")
     assert "may already have been carried out" in error["message"] and error["retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_inside_http_200_is_not_unclear(monkeypatch):
+    def handler(request):
+        if json.loads(request.content)["method"] == "Login":
+            return httpx.Response(200, json={"visa": "v"})
+        return httpx.Response(200, json={"error": {"code": -32000, "message": "Access denied"}})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(api, "_get_http_client", lambda: http)
+    error = await failure(api.CoveClient("p", "u", "s", "https://cove.test/api"), "AddUser")
+    assert "Access denied" in error["message"] and "may already" not in error["message"]
