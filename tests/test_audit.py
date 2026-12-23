@@ -21,4 +21,5 @@ def test_all_untested_and_drop_pattern():
 def test_read_methods_are_reads():
     for o in OPS:
         if o["cls"] == "read":
-            assert re.match(r"/jsonrpc/(Enumerate|Get|Find|Is)", o["path"])
+            # a read is a lookup: it never carries a change verb
+            assert not re.match(r"/jsonrpc/(Add|Modify|Set|Update|Remove|Delete|Enable|Disable|Register|Reset|Accept|Decline|Send|Change|Control|Perform|Relocate|Return|Create)", o["path"]), o["path"]

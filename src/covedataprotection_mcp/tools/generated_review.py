@@ -1,8 +1,9 @@
 """Review decisions applied on top of the generated operation table (see generated_ops.py).
 
-Only plain reads are registered. Reads that return pricing, templates or other content that cannot be shown to be free of
-withheld data are restricted_read and stay unregistered. Body keys are checked against the documented fields and the
-withheld-key pattern, so the free-form body cannot probe withheld columns. Lists are paged locally (limit/offset).
+Reads that return pricing, templates or other content that cannot be shown to be free of withheld data are
+restricted_read. Body keys of a read are checked against the documented fields and the withheld-key pattern, so the
+free-form body cannot probe withheld columns. Lists are paged locally (limit/offset). Two reads return a credential
+(an installer command line, a remote-access locator): they say so first and are the only place it is returned.
 """
 import json
 import re
@@ -12,6 +13,20 @@ DEMOTE = frozenset("covedataprotection_" + n for n in (
     "get_partner_price_currency", "enumerate_templates", "enumerate_ever_hosted_accounts",
 ))
 PAGE_MAX = 50
+# Not constant at the vendor (or sent once by the client): treated as changes, so an unclear outcome is never retryable.
+CHANGING_GETS = frozenset("covedataprotection_" + n for n in (
+    "get_eula_info", "get_partner_eula_info", "get_end_customer_eula_state", "get_auto_deploy_command_line",
+    "generate_reinstallation_passphrase", "resolve_storage_node_executor",
+))
+SECRET_READS = {
+    "covedataprotection_get_auto_deploy_command_line": "the installer command line, which carries the partner's deployment credentials",
+    "covedataprotection_get_remote_client_connection_locator": "the remote-access connection locator of a backup device",
+    "covedataprotection_generate_reinstallation_passphrase": "a newly generated reinstallation passphrase of a backup device",
+    "covedataprotection_get_encryption_key_by_passphrase": "the encryption key of a backup device, looked up with its passphrase",
+    "covedataprotection_get_auto_login_url": "a single sign-on login URL for a partner, which logs in whoever opens it",
+    "covedataprotection_get_user_passport": "a signed passport with session and authentication tokens for the user",
+}
+SECRET_CAP = 200000  # a secret is never cut at the usual string limit; only an absurd reply is refused
 
 
 def _local(py, desc):
@@ -21,9 +36,13 @@ def _local(py, desc):
 
 def apply(ops):
     for op in ops:
+        if op["name"] in CHANGING_GETS and op["cls"] in ("read", "restricted_read"):
+            op["cls"] = "high_risk" if op["name"] in SECRET_READS else "write"
         if op["name"] in DEMOTE and op["cls"] == "read":
             op["cls"] = "restricted_read"
-        if op["cls"] != "read" or any(p.get("local") for p in op["params"]):
+        if op["name"] in SECRET_READS and not op["summary"].startswith("Returns a password / secret"):
+            op["summary"] = f"Returns a password / secret in plain text: {SECRET_READS[op['name']]}. " + op["summary"]
+        if op["name"] in SECRET_READS or op["cls"] not in ("read", "restricted_read") or any(p.get("local") for p in op["params"]):
             continue
         op["params"] = op["params"] + [
             _local("limit", "Items of a list to return, 1-50 (default 50). Applied locally."),
@@ -45,6 +64,11 @@ def _bad_keys(o, pattern) -> bool:
     return False
 
 
+def _nested(op, body):
+    """Keys below the documented top-level fields (the top-level names are checked against the documented list)."""
+    return [v for v in body.values() if isinstance(v, (dict, list))]
+
+
 async def guard(op, kw, client):
     """Refuse, before any request, a body that names withheld or undocumented fields and a bad limit/offset."""
     from . import generated as g
@@ -64,7 +88,7 @@ async def guard(op, kw, client):
         unknown = sorted(set(body) - _fields(op))
         if unknown:
             return deny(f"Unknown body field(s): {', '.join(map(str, unknown))}. Documented fields: {', '.join(sorted(_fields(op)))}")
-        if _bad_keys(body, g.DROP_PATTERN):
+        if op["cls"] in ("read", "restricted_read") and _bad_keys(_nested(op, body), g.DROP_PATTERN):
             return deny("Body field names that match withheld data are not allowed")
     return None
 
@@ -83,6 +107,11 @@ def shape(op, kw, data):
     """Page a list reply locally and say how to get the rest; any cut reply carries an instruction."""
     from . import generated as g
 
+    if op["name"] in SECRET_READS:  # the one place the value is returned as the vendor sent it: no key drop, no string cap
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(text) > SECRET_CAP:
+            return g.error_envelope("upstream_error", "The reply is too large to return.", True)
+        return text
     paged = any(p.get("local") for p in op["params"])
     key = None
     if isinstance(data, list):

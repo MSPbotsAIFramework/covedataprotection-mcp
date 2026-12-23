@@ -60,8 +60,17 @@ def tools(result):
     return {t["name"]: t for t in result["tools"]}
 
 
-def _served(cls):
-    return [op["name"] for op in OPS if op["cls"] == cls]
+def _served(*classes):
+    return [op["name"] for op in OPS if op["cls"] in classes and op["name"] not in explicit_never()]
+
+
+def explicit_never():
+    from covedataprotection_mcp.tools import generated as G
+
+    return set(G.NEVER_SERVED) | set(G.EXCLUDED)
+
+
+ALL = ("read", "restricted_read", "write", "high_risk")
 
 
 def test_listed_only_with_the_header(rpc):
@@ -70,7 +79,7 @@ def test_listed_only_with_the_header(rpc):
     original = {t.name for t in asyncio.run(create_mcp_server(Settings()).list_tools())}
     assert set(plain) == original  # without the header: exactly the tools there were before
     new = set(opened) - set(plain)
-    assert new == set(_served("read")) and new
+    assert new == set(_served(*ALL)) and new
     assert all(opened[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: opened[n] for n in plain} == plain
     assert set(tools(rpc("tools/list"))) == set(plain)
@@ -90,15 +99,33 @@ def test_a_new_tool_runs_with_the_header(rpc):
     assert rpc.sent
 
 
-@pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_restricted_reads(rpc, cls):
+@pytest.mark.parametrize("cls", ["read", "restricted_read", "write", "high_risk"])
+def test_every_class_is_listed_and_callable_with_the_header_only(rpc, cls):
     names = _served(cls)
     if not names:
         pytest.skip(f"no {cls} operations in this vendor")
-    assert not set(names) & set(tools(rpc("tools/list", headers=OPEN)))
+    opened = tools(rpc("tools/list", headers=OPEN))
+    assert set(names) <= set(opened)
+    for n in names:
+        assert "confirm" not in opened[n]["inputSchema"].get("properties", {}), n  # the header is the only switch
+    # without the header: not listed, not callable, nothing sent
     for name in names:
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
-    assert not rpc.sent
+        r = rpc("tools/call", {"name": name, "arguments": _args(BYNAME[name])})
+        assert r["isError"] and "Unknown tool" in r["content"][0]["text"], name
+    assert not _upstream(rpc.sent)
+    # with it: the call goes upstream exactly once (a write is never repeated)
+    for name in names:
+        before = _upstream(rpc.sent)
+        r = rpc("tools/call", {"name": name, "arguments": _args(BYNAME[name])}, OPEN)
+        assert not r.get("isError"), (name, r)
+        assert _upstream(rpc.sent) - before == 1, name  # one vendor call per tool call
+
+
+def _upstream(sent):
+    return sum(1 for r in sent if json.loads(r.content).get("method") != "Login")
+
+
+BYNAME = {o["name"]: o for o in OPS}
 
 
 def test_production_entry_passes_the_gate(monkeypatch):

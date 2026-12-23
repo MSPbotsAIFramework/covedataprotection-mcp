@@ -129,8 +129,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -222,6 +220,11 @@ async def test_tool(name):
     assert json.loads(out) == {"a": [1]}  # nulls / empty values trimmed
 
 
+def _params(tool):
+    schema = getattr(tool, "parameters", None) or getattr(tool, "inputSchema", None) or {}
+    return set(schema.get("properties", {}))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", sorted(BY))
 async def test_gating_and_meta(name):
@@ -238,15 +241,16 @@ async def test_gating_and_meta(name):
     with respx.mock(assert_all_called=False) as mock:
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
-        app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
+        assert route.call_count == 0  # no grant: nothing reached the vendor
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
         assert route.call_count == 0
+        # no second switch: a granted call is sent upstream exactly once, with no confirm parameter
+        assert "confirm" not in _params(tool), name
+        _app(grant=lambda n: n == name)
+        await app.call_tool(name, _args(op))
+        assert route.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -324,3 +328,48 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+@pytest.mark.asyncio
+async def test_secret_tools_say_so_first_and_are_the_only_plaintext():
+    from covedataprotection_mcp.tools.generated_review import SECRET_READS
+
+    assert SECRET_READS
+    app = _app()
+    for name in SECRET_READS:
+        tool = await _get_tool(app, name)
+        assert tool.description.startswith("Returns a password / secret in plain text"), name
+        assert tool.meta["requiresExplicitGrant"] is True
+        assert BY[name]["cls"] in ("restricted_read", "high_risk"), name
+    for name in BY:
+        if name not in SECRET_READS:
+            assert "plain text" not in (await _get_tool(app, name)).description, name
+            assert "plain text" not in BY[name]["summary"], name
+
+
+@pytest.mark.asyncio
+async def test_secret_only_comes_back_from_its_own_tool():
+    from covedataprotection_mcp.tools.generated_review import SECRET_READS
+
+    reply = {"result": {"name": "n", "password": "SECRET-PW", "token": "SECRET-TK", "passphrase": "SECRET-PP"}}
+    app = _app()
+    for name, op in BY.items():
+        if name in SECRET_READS or op["cls"] not in ("read", "restricted_read"):
+            continue
+        with respx.mock(assert_all_called=False) as mock:
+            mock.route().mock(return_value=httpx.Response(200, json=reply))
+            out = _text(await app.call_tool(name, _args(op)))
+        assert "SECRET-" not in out, name
+
+
+@pytest.mark.asyncio
+async def test_secret_is_not_in_errors_or_logs(caplog):
+    from covedataprotection_mcp.tools.generated_review import SECRET_READS
+
+    app = _app()
+    name = sorted(SECRET_READS)[0]
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route().mock(return_value=httpx.Response(500, json={"password": "SECRET-PW", "message": "SECRET-PW"}))
+        with caplog.at_level("DEBUG"):
+            out = _text(await app.call_tool(name, _args(BY[name])))
+    assert "SECRET-PW" not in caplog.text

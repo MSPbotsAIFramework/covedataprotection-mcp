@@ -227,6 +227,8 @@ class CoveClient:
             raise CoveError(resp.status_code, data.get("raw_response") or resp.text)
 
 
+# Get* methods the vendor schema marks as not constant: sent once like a change.
+_NON_IDEMPOTENT_GETS = frozenset(("GetAutoDeployCommandLine", "GetEndCustomerEulaState", "GetEulaInfo", "GetPartnerEulaInfo", "GetUserPassport"))
 _READ_PREFIXES = ("Get", "Enumerate", "Find", "Is", "Lookup", "Verify")
 
 
@@ -244,4 +246,4 @@ class GeneratedClient:
         name = path[len("/jsonrpc/"):]
         if not name.isalnum():
             raise CoveError(400, "Invalid method name")
-        return await self._client.call(name, json_body if isinstance(json_body, dict) else {}, retry=name.startswith(_READ_PREFIXES))
+        return await self._client.call(name, json_body if isinstance(json_body, dict) else {}, retry=name.startswith(_READ_PREFIXES) and name not in _NON_IDEMPOTENT_GETS)
